@@ -1,0 +1,79 @@
+#!/bin/bash
+WL="/etc/dnsmasq-cake.d/whitelist.conf"
+ACTION="$1"
+TARGET="$2"
+COMMENT="$3"
+
+case "$ACTION" in
+  add)
+    if [ -z "$TARGET" ]; then
+      echo "Usage: cake-vip add <MAC> [name]"
+      exit 1
+    fi
+    MAC=$(echo "$TARGET" | tr 'A-Z' 'a-z')
+    sudo sed -i "\|$MAC|d" "$WL"
+    if [ -z "$COMMENT" ]; then
+      COMMENT=$(awk -v m="$MAC" '$2==m {print $4}' /var/lib/misc/dnsmasq.leases 2>/dev/null)
+    fi
+    if [ -n "$COMMENT" ] && [ "$COMMENT" != "*" ]; then
+      echo "dhcp-host=$MAC,set:vip # $COMMENT" | sudo tee -a "$WL" >/dev/null
+    else
+      echo "dhcp-host=$MAC,set:vip" | sudo tee -a "$WL" >/dev/null
+    fi
+    sudo systemctl restart cake-dhcp.service 2>/dev/null || true
+    echo "OK: $MAC added to VIP list (direct router gateway)."
+    ;;
+  del|remove)
+    if [ -z "$TARGET" ]; then
+      echo "Usage: cake-vip del <MAC>"
+      exit 1
+    fi
+    MAC=$(echo "$TARGET" | tr 'A-Z' 'a-z')
+    sudo sed -i "\|$MAC|d" "$WL"
+    sudo systemctl restart cake-dhcp.service 2>/dev/null || true
+    echo "OK: $MAC removed from VIP list."
+    ;;
+  clear)
+    sudo truncate -s 0 "$WL"
+    sudo systemctl restart cake-dhcp.service 2>/dev/null || true
+    echo "OK: VIP list cleared."
+    ;;
+  *)
+    echo "=== VIP devices (bypass CAKE) ==="
+    if [ -s "$WL" ]; then
+      while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        mac=$(echo "$line" | sed -E 's/^dhcp-host=([^,]+).*/\1/')
+        note=$(echo "$line" | sed -n 's/.*# *//p')
+        ip=$(awk -v m="$mac" '$2==m {print $3}' /var/lib/misc/dnsmasq.leases 2>/dev/null)
+        name=$(awk -v m="$mac" '$2==m {print $4}' /var/lib/misc/dnsmasq.leases 2>/dev/null)
+        if [ -z "$ip" ]; then
+          ip=$(ip neigh show | awk -v m="$mac" 'tolower($5)==m {print $1; exit}')
+        fi
+        [ -z "$ip" ] && ip="static/offline"
+        if [ -n "$note" ]; then
+          label="$note"
+        elif [ -n "$name" ] && [ "$name" != "*" ]; then
+          label="$name"
+        else
+          label="VIP"
+        fi
+        printf "  %-17s -> %-15s (%s)\n" "$mac" "$ip" "$label"
+      done < "$WL"
+    else
+      echo "  (none)"
+    fi
+    echo ""
+    echo "=== Connected devices (DHCP leases) ==="
+    if [ -s /var/lib/misc/dnsmasq.leases ]; then
+      awk '{printf "  %-17s -> %-15s (%s)\n", $2, $3, $4}' /var/lib/misc/dnsmasq.leases
+    else
+      echo "  (no active leases)"
+    fi
+    echo ""
+    echo "Commands:"
+    echo "  cake-vip add <MAC> [name] - add device to VIP"
+    echo "  cake-vip del <MAC>        - remove device from VIP"
+    echo "  cake-vip clear            - remove all VIP devices"
+    ;;
+esac

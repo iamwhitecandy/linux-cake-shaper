@@ -1,0 +1,17 @@
+[Unit]
+Description=Restore router DHCP on gateway shutdown
+DefaultDependencies=no
+Before=shutdown.target reboot.target halt.target
+Requires=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/router-cake.env
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/huawei-dhcp-toggle.py 1
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

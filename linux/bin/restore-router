@@ -1,0 +1,14 @@
+#!/bin/bash
+[ -f /etc/router-cake.env ] && . /etc/router-cake.env
+ROUTER_IP="${ROUTER_IP:-192.168.1.1}"
+
+echo "Stopping gateway DHCP server and removing CAKE qdisc..."
+sudo systemctl disable --now cake-dhcp.service 2>/dev/null || true
+for dev in /sys/class/net/*; do
+    dev="$(basename "$dev")"
+    if [ "$dev" != "lo" ]; then
+        sudo tc qdisc del dev "$dev" root 2>/dev/null || true
+    fi
+done
+echo "Restoring router $ROUTER_IP built-in DHCP (router will reboot for ~45s)..."
+sudo -E /usr/local/sbin/huawei-dhcp-toggle.py 1

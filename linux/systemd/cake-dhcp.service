@@ -1,0 +1,15 @@
+[Unit]
+Description=CAKE Gateway DHCP Server (dnsmasq)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/router-cake.env
+ExecStartPre=/usr/local/sbin/cake-shaper.sh
+ExecStart=/usr/local/sbin/cake-dhcp-start.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

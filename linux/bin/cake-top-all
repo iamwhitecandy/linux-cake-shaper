@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+import http.client
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+
+
+def get_default_iface():
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if "dev" in parts:
+                return parts[parts.index("dev") + 1]
+    except Exception:
+        pass
+    return "eth0"
+
+
+def get_local_ip(router_ip):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((router_ip, 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return os.environ.get("CAKE_GATEWAY_IP", "192.168.1.10")
+
+
+ROUTER_IP = os.environ.get("ROUTER_IP", "192.168.1.1")
+LAN_PREFIX = ".".join(ROUTER_IP.split(".")[:3]) + "."
+IFACE = os.environ.get("CAKE_IFACE") or get_default_iface()
+LEASE_FILE = "/var/lib/misc/dnsmasq.leases"
+VIP_FILE = "/etc/dnsmasq-cake.d/whitelist.conf"
+IGNORE_LOCAL = {ROUTER_IP, get_local_ip(ROUTER_IP), f"{LAN_PREFIX}255"}
+
+
+def get_router_bytes(ses_cache):
+    try:
+        conn = http.client.HTTPConnection(ROUTER_IP, 80, timeout=1.2)
+        if not ses_cache.get("cookie"):
+            conn.request("GET", "/api/webserver/SesTokInfo")
+            r = conn.getresponse()
+            data = r.read().decode("utf-8", errors="ignore")
+            ses_cache["cookie"] = ET.fromstring(data).findtext("SesInfo")
+            conn.close()
+            conn = http.client.HTTPConnection(ROUTER_IP, 80, timeout=1.2)
+
+        conn.request("GET", "/api/monitoring/traffic-statistics", headers={"Cookie": ses_cache["cookie"]})
+        r = conn.getresponse()
+        xml_str = r.read().decode("utf-8", errors="ignore")
+        conn.close()
+        if "<error>" in xml_str:
+            ses_cache["cookie"] = None
+            return None
+        root = ET.fromstring(xml_str)
+        dl = int(root.findtext("CurrentDownload") or 0)
+        ul = int(root.findtext("CurrentUpload") or 0)
+        dl_rate = int(root.findtext("CurrentDownloadRate") or 0)
+        ul_rate = int(root.findtext("CurrentUploadRate") or 0)
+        return (dl + ul, (dl_rate + ul_rate) * 8.0)
+    except Exception:
+        return None
+
+
+def load_devices():
+    names = {}
+    mac_to_ip = {}
+    vips = {}
+
+    try:
+        out = subprocess.check_output(["ip", "-4", "neigh", "show", "dev", IFACE], text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[0].startswith(LAN_PREFIX) and parts[0] not in IGNORE_LOCAL:
+                ip = parts[0]
+                if "lladdr" in parts:
+                    idx = parts.index("lladdr")
+                    if idx + 1 < len(parts):
+                        mac = parts[idx + 1].lower()
+                        mac_to_ip[mac] = ip
+                        names[ip] = mac
+    except Exception:
+        pass
+
+    try:
+        with open(LEASE_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 4:
+                    mac = parts[1].lower()
+                    ip = parts[2]
+                    name = parts[3] if parts[3] != "*" else mac
+                    mac_to_ip[mac] = ip
+                    names[ip] = name[:20]
+    except Exception:
+        pass
+
+    try:
+        with open(VIP_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or not line.startswith("dhcp-host="):
+                    continue
+                mac = line.split("=")[1].split(",")[0].strip().lower()
+                label = mac
+                if "#" in line:
+                    label = line.split("#", 1)[1].strip()
+                ip = mac_to_ip.get(mac)
+                if ip:
+                    base_name = names.get(ip, label)[:15]
+                    if base_name == mac and label != mac:
+                        base_name = label[:15]
+                    vips[ip] = base_name
+                    names[ip] = f"{base_name} [VIP]"
+    except Exception:
+        pass
+
+    return names, vips
+
+
+def fmt_rate(bps):
+    if bps >= 1_000_000:
+        return f"{bps / 1_000_000:6.2f} Mbit/s"
+    if bps >= 1_000:
+        return f"{bps / 1_000:6.1f} Kbit/s"
+    return f"{int(bps):6d}  bit/s"
+
+
+def main():
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", sys.executable] + sys.argv)
+
+    once = "-1" in sys.argv or "--once" in sys.argv
+    interval = 2.0
+
+    # ETH_P_ALL captures both RX (client upload) and TX (un-NAT'd client download)
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+    sock.bind((IFACE, 0))
+    sock.setblocking(False)
+    ses_cache = {}
+
+    try:
+        while True:
+            t_start = time.monotonic()
+            r_start = get_router_bytes(ses_cache)
+            dev_bytes = defaultdict(int)
+            peer_bytes = defaultdict(lambda: defaultdict(int))
+
+            while True:
+                now = time.monotonic()
+                rem = interval - (now - t_start)
+                if rem <= 0:
+                    break
+                try:
+                    pkt, addr = sock.recvfrom(65535)
+                except BlockingIOError:
+                    time.sleep(min(0.02, max(0.001, rem)))
+                    continue
+
+                if len(pkt) < 34:
+                    continue
+                if struct.unpack("!H", pkt[12:14])[0] != 0x0800:
+                    continue
+                ip_hdr = pkt[14:34]
+                if (ip_hdr[0] >> 4) != 4:
+                    continue
+                ip_tot_len = struct.unpack("!H", ip_hdr[2:4])[0]
+                tot_len = (
+                    len(pkt)
+                    if (ip_tot_len < 20 or len(pkt) > max(64, ip_tot_len + 14))
+                    else (ip_tot_len + 14)
+                )
+                src_ip = socket.inet_ntoa(ip_hdr[12:16])
+                dst_ip = socket.inet_ntoa(ip_hdr[16:20])
+
+                src_local = src_ip.startswith(LAN_PREFIX)
+                dst_local = dst_ip.startswith(LAN_PREFIX)
+                is_outgoing = addr[2] == socket.PACKET_OUTGOING
+
+                if not is_outgoing and src_local and not dst_local and src_ip not in IGNORE_LOCAL:
+                    if not dst_ip.startswith(("224.", "239.")) and dst_ip != "255.255.255.255":
+                        dev_bytes[src_ip] += tot_len
+                        peer_bytes[src_ip][dst_ip] += tot_len
+                elif is_outgoing and dst_local and not src_local and dst_ip not in IGNORE_LOCAL:
+                    if not src_ip.startswith(("224.", "239.")):
+                        dev_bytes[dst_ip] += tot_len
+                        peer_bytes[dst_ip][src_ip] += tot_len
+
+            elapsed = max(0.1, time.monotonic() - t_start)
+            r_end = get_router_bytes(ses_cache)
+
+            names, vips = load_devices()
+            all_ips = set(names.keys()) | set(dev_bytes.keys())
+
+            cake_bps = sum((b * 8.0) / elapsed for b in dev_bytes.values())
+
+            router_bps = 0.0
+            if r_start and r_end:
+                delta_b = r_end[0] - r_start[0]
+                router_bps = (delta_b * 8.0) / elapsed if delta_b >= 0 else r_end[1]
+            elif r_end:
+                router_bps = r_end[1]
+
+            vip_bypass_bps = max(0.0, router_bps - cake_bps)
+
+            rows = []
+            for ip in all_ips:
+                b = dev_bytes.get(ip, 0)
+                bps = (b * 8.0) / elapsed
+                if ip in vips and bps == 0:
+                    bps = -1.0
+                    rate_str = "   [in VIP]  "
+                    peer_str = f"Direct -> {ROUTER_IP} (Bypass CAKE)"
+                else:
+                    rate_str = fmt_rate(bps)
+                    peers = peer_bytes.get(ip, {})
+                    top_peers = sorted(peers.items(), key=lambda x: x[1], reverse=True)[:3]
+                    peer_str = ", ".join(p[0] for p in top_peers) if top_peers else "-"
+                rows.append((bps, ip, names.get(ip, "-"), rate_str, peer_str))
+
+            rows.sort(key=lambda x: (x[0], [int(o) for o in x[1].split(".")]), reverse=True)
+
+            if not once:
+                sys.stdout.write("\033[2J\033[H")
+            print("=== CAKE-TOP-ALL: All Devices + VIP + Router 4G Total (Ctrl+C to exit) ===")
+            print(f"{'IP Address':<16} {'Device':<22} {'Speed':>13}   {'Talking with / Route'}")
+            print("-" * 95)
+            for bps, ip, name, rate_str, peer_str in rows:
+                print(f"{ip:<16} {name:<22} {rate_str:>13}   {peer_str}")
+            print("-" * 95)
+            total_all = max(router_bps, cake_bps + vip_bypass_bps)
+            print(f"{'CAKE Total (Shaped via Gateway):':<39} {fmt_rate(cake_bps):>13}")
+            print(f"{'Outside CAKE (VIP + Other Direct):':<39} {fmt_rate(vip_bypass_bps):>13}")
+            print(f"{'ROUTER 4G TOTAL:':<39} {fmt_rate(total_all):>13}")
+            sys.stdout.flush()
+
+            if once:
+                break
+    except KeyboardInterrupt:
+        print("\nExited.")
+
+
+if __name__ == "__main__":
+    main()

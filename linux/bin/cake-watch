@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from collections import defaultdict
+from datetime import timedelta
+
+
+def get_default_iface():
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if "dev" in parts:
+                return parts[parts.index("dev") + 1]
+    except Exception:
+        pass
+    return "eth0"
+
+
+def get_local_ip(router_ip):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((router_ip, 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return os.environ.get("CAKE_GATEWAY_IP", "192.168.1.10")
+
+
+ROUTER_IP = os.environ.get("ROUTER_IP", "192.168.1.1")
+LAN_PREFIX = ".".join(ROUTER_IP.split(".")[:3]) + "."
+IFACE = os.environ.get("CAKE_IFACE") or get_default_iface()
+LOCAL_IP = get_local_ip(ROUTER_IP)
+LEASE_FILE = "/var/lib/misc/dnsmasq.leases"
+IGNORE_LOCAL = {ROUTER_IP, LOCAL_IP, f"{LAN_PREFIX}255", "255.255.255.255"}
+
+SERVICE_CACHE = {}
+PENDING_RESOLVE = set()
+RESOLVE_LOCK = threading.Lock()
+
+KNOWN_KEYWORDS = [
+    ("Telegram", "Telegram"),
+    ("Google", "Google / YouTube"),
+    ("YouTube", "Google / YouTube"),
+    ("Facebook", "Meta (FB / Insta / WhatsApp)"),
+    ("Meta Platforms", "Meta (FB / Insta / WhatsApp)"),
+    ("Instagram", "Meta (FB / Insta / WhatsApp)"),
+    ("WhatsApp", "WhatsApp"),
+    ("TikTok", "TikTok / ByteDance"),
+    ("ByteDance", "TikTok / ByteDance"),
+    ("Apple", "Apple (iCloud / Services)"),
+    ("Microsoft", "Microsoft / Windows"),
+    ("Cloudflare", "Cloudflare CDN"),
+    ("Amazon", "Amazon / AWS"),
+    ("Fastly", "Fastly CDN"),
+    ("Akamai", "Akamai CDN"),
+    ("Valve", "Steam / Valve"),
+    ("Netflix", "Netflix"),
+    ("Spotify", "Spotify"),
+    ("Discord", "Discord"),
+    ("Twitter", "X / Twitter"),
+    ("Viber", "Viber"),
+    ("Blizzard", "Blizzard / Battle.net"),
+    ("Epic Games", "Epic Games"),
+    ("Yandex", "Yandex"),
+    ("Mail.ru", "VK / Mail.ru"),
+    ("VKontakte", "VK / Mail.ru"),
+]
+
+
+def clean_org_name(org_raw, host_raw):
+    combined = f"{org_raw or ''} {host_raw or ''}".lower()
+    for kw, label in KNOWN_KEYWORDS:
+        if kw.lower() in combined:
+            return label
+    if org_raw:
+        # Strip leading ASN token ("AS15169 Google LLC" -> "Google LLC")
+        parts = org_raw.split(" ", 1)
+        if parts[0].startswith("AS") and len(parts) > 1:
+            return parts[1][:25]
+        return org_raw[:25]
+    if host_raw:
+        return host_raw[:25]
+    return "Unknown / Hosting"
+
+
+def resolver_worker():
+    while True:
+        target_ip = None
+        with RESOLVE_LOCK:
+            if PENDING_RESOLVE:
+                target_ip = PENDING_RESOLVE.pop()
+        if not target_ip:
+            time.sleep(0.3)
+            continue
+
+        org_name = None
+        host_name = None
+
+        try:
+            host_name = socket.gethostbyaddr(target_ip)[0]
+        except Exception:
+            host_name = None
+
+        try:
+            req = urllib.request.Request(
+                f"https://ipinfo.io/{target_ip}/json",
+                headers={"User-Agent": "curl/7.88.1"},
+            )
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                org_name = data.get("org")
+                if not host_name and data.get("hostname"):
+                    host_name = data.get("hostname")
+        except Exception:
+            pass
+
+        label = clean_org_name(org_name, host_name)
+        with RESOLVE_LOCK:
+            SERVICE_CACHE[target_ip] = label
+        time.sleep(0.1)
+
+
+def get_service(ip):
+    with RESOLVE_LOCK:
+        if ip in SERVICE_CACHE:
+            return SERVICE_CACHE[ip]
+        if ip not in PENDING_RESOLVE and len(PENDING_RESOLVE) < 100:
+            PENDING_RESOLVE.add(ip)
+    return "Resolving..."
+
+
+def load_leases():
+    names = {}
+    try:
+        with open(LEASE_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 4:
+                    ip = parts[2]
+                    name = parts[3] if parts[3] != "*" else parts[1]
+                    names[ip] = name[:20]
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["ip", "-4", "neigh", "show", "dev", IFACE], text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 1 and parts[0].startswith(LAN_PREFIX):
+                ip = parts[0]
+                if ip not in names and ip not in IGNORE_LOCAL:
+                    names[ip] = parts[4] if len(parts) >= 5 and "lladdr" in parts else ip
+    except Exception:
+        pass
+    return names
+
+
+def fmt_bytes(b):
+    if b >= 1_073_741_824:
+        return f"{b / 1_073_741_824:6.2f} GB"
+    if b >= 1_048_576:
+        return f"{b / 1_048_576:6.2f} MB"
+    if b >= 1024:
+        return f"{b / 1024:6.1f} KB"
+    return f"{int(b):6d}  B"
+
+
+def fmt_rate(bps):
+    if bps >= 1_000_000:
+        return f"{bps / 1_000_000:6.2f} Mbit/s"
+    if bps >= 1_000:
+        return f"{bps / 1_000:6.1f} Kbit/s"
+    return f"{int(bps):6d}  bit/s"
+
+
+def resolve_target(arg, leases):
+    if not arg or arg.lower() in ("all", "--all", "-a"):
+        return "ALL"
+    for ip, name in leases.items():
+        if arg == ip or arg.lower() in name.lower():
+            return ip
+    if arg.replace(".", "").isdigit():
+        return arg
+    return "ALL"
+
+
+def main():
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", sys.executable] + sys.argv)
+
+    leases = load_leases()
+    target_arg = "all"
+    log_file = None
+
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--log", "-l"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                log_file = args[i + 1]
+                i += 1
+            else:
+                log_file = os.path.join(
+                    os.getcwd(), f"cake-watch-{time.strftime('%Y%m%d-%H%M%S')}.log"
+                )
+        elif not a.startswith("-"):
+            target_arg = a
+        i += 1
+
+    target_ip = resolve_target(target_arg, leases)
+
+    t = threading.Thread(target=resolver_worker, daemon=True)
+    t.start()
+
+    # ETH_P_ALL captures both RX (client upload) and TX (un-NAT'd client download)
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+    sock.bind((IFACE, 0))
+    sock.setblocking(False)
+
+    t_launch = time.monotonic()
+    dev_total_bytes = defaultdict(int)
+    peer_total_bytes = defaultdict(lambda: defaultdict(int))
+    window_interval = 1.0
+    current_leases = leases
+
+    try:
+        while True:
+            t_win_start = time.monotonic()
+            win_dev_bytes = defaultdict(int)
+            win_peer_bytes = defaultdict(lambda: defaultdict(int))
+
+            while True:
+                now = time.monotonic()
+                rem = window_interval - (now - t_win_start)
+                if rem <= 0:
+                    break
+                try:
+                    pkt, addr = sock.recvfrom(65535)
+                except BlockingIOError:
+                    time.sleep(min(0.02, max(0.001, rem)))
+                    continue
+
+                if len(pkt) < 34:
+                    continue
+                if struct.unpack("!H", pkt[12:14])[0] != 0x0800:
+                    continue
+                ip_hdr = pkt[14:34]
+                if (ip_hdr[0] >> 4) != 4:
+                    continue
+                ip_tot_len = struct.unpack("!H", ip_hdr[2:4])[0]
+                tot_len = (
+                    len(pkt)
+                    if (ip_tot_len < 20 or len(pkt) > max(64, ip_tot_len + 14))
+                    else (ip_tot_len + 14)
+                )
+                src_ip = socket.inet_ntoa(ip_hdr[12:16])
+                dst_ip = socket.inet_ntoa(ip_hdr[16:20])
+
+                src_local = src_ip.startswith(LAN_PREFIX)
+                dst_local = dst_ip.startswith(LAN_PREFIX)
+                is_outgoing = addr[2] == socket.PACKET_OUTGOING
+
+                client_ip = None
+                ext_ip = None
+
+                if not is_outgoing and src_local and not dst_local and src_ip not in IGNORE_LOCAL:
+                    if not dst_ip.startswith(("224.", "239.")) and dst_ip != "255.255.255.255":
+                        client_ip = src_ip
+                        ext_ip = dst_ip
+                elif is_outgoing and dst_local and not src_local and dst_ip not in IGNORE_LOCAL:
+                    if not src_ip.startswith(("224.", "239.")):
+                        client_ip = dst_ip
+                        ext_ip = src_ip
+
+                if client_ip and ext_ip:
+                    dev_total_bytes[client_ip] += tot_len
+                    peer_total_bytes[client_ip][ext_ip] += tot_len
+                    win_dev_bytes[client_ip] += tot_len
+                    win_peer_bytes[client_ip][ext_ip] += tot_len
+                    get_service(ext_ip)
+
+            elapsed_win = max(0.1, time.monotonic() - t_win_start)
+            uptime_sec = int(time.monotonic() - t_launch)
+            uptime_str = str(timedelta(seconds=uptime_sec))
+            current_leases = load_leases()
+
+            sys.stdout.write("\033[2J\033[H")
+
+            if target_ip == "ALL":
+                total_all_bytes = sum(dev_total_bytes.values())
+                cur_all_bps = sum(win_dev_bytes.values()) * 8.0 / elapsed_win
+
+                print(f"=== CAKE-WATCH: All Devices Live Monitor | Active: {uptime_str} (Ctrl+C to exit) ===")
+                print(f"Total Transferred: {fmt_bytes(total_all_bytes)} | Current Overall Speed: {fmt_rate(cur_all_bps)}")
+                print("-" * 105)
+                print(f"{'Client IP':<15} {'Device Name':<20} {'Total Data':>12} {'Speed':>13}   {'Top Services / Destinations'}")
+                print("-" * 105)
+
+                sorted_clients = sorted(
+                    set(dev_total_bytes.keys()) | set(current_leases.keys()),
+                    key=lambda ip: dev_total_bytes.get(ip, 0),
+                    reverse=True,
+                )
+
+                for ip in sorted_clients:
+                    t_bytes = dev_total_bytes.get(ip, 0)
+                    bps = (win_dev_bytes.get(ip, 0) * 8.0) / elapsed_win
+                    dev_name = current_leases.get(ip, "-")[:20]
+
+                    svc_bytes = defaultdict(int)
+                    for ext_ip, b_cnt in peer_total_bytes[ip].items():
+                        svc_name = get_service(ext_ip)
+                        svc_bytes[svc_name] += b_cnt
+
+                    top_svcs = sorted(svc_bytes.items(), key=lambda x: x[1], reverse=True)[:2]
+                    if top_svcs:
+                        svc_str = ", ".join(f"{name} ({fmt_bytes(cnt)})" for name, cnt in top_svcs)
+                    else:
+                        svc_str = "-"
+
+                    print(f"{ip:<15} {dev_name:<20} {fmt_bytes(t_bytes):>12} {fmt_rate(bps):>13}   {svc_str}")
+
+                print("-" * 105)
+                print(f"Tip: Run 'cake-watch <IP>' (e.g. cake-watch {LAN_PREFIX}105) for a per-device breakdown.")
+            else:
+                dev_name = current_leases.get(target_ip, target_ip)
+                t_bytes = dev_total_bytes.get(target_ip, 0)
+                cur_bps = (win_dev_bytes.get(target_ip, 0) * 8.0) / elapsed_win
+
+                print(f"=== CAKE-WATCH: Target [{target_ip} - {dev_name}] | Active: {uptime_str} (Ctrl+C to exit) ===")
+                print(f"Total Transferred: {fmt_bytes(t_bytes)} | Current Speed: {fmt_rate(cur_bps)}")
+                print("-" * 98)
+                print(f"{'Service / Organization':<32} {'External IP':<16} {'Total Data':>12} {'Current Speed':>14}")
+                print("-" * 98)
+
+                peers = peer_total_bytes.get(target_ip, {})
+                sorted_peers = sorted(peers.items(), key=lambda x: x[1], reverse=True)
+
+                if not sorted_peers:
+                    print("  No external traffic recorded yet for this device...")
+                else:
+                    for ext_ip, b_cnt in sorted_peers[:25]:
+                        svc_name = get_service(ext_ip)
+                        p_bps = (win_peer_bytes[target_ip].get(ext_ip, 0) * 8.0) / elapsed_win
+                        print(f"{svc_name:<32} {ext_ip:<16} {fmt_bytes(b_cnt):>12} {fmt_rate(p_bps):>14}")
+
+                print("-" * 98)
+
+            sys.stdout.flush()
+
+    except KeyboardInterrupt:
+        print("\n\n=== Monitoring stopped. Final Summary ===")
+        uptime_sec = int(time.monotonic() - t_launch)
+        summary_lines = [
+            "=== CAKE-WATCH FINAL SUMMARY ===",
+            f"Duration: {timedelta(seconds=uptime_sec)}",
+        ]
+        if target_ip == "ALL":
+            for ip, b in sorted(dev_total_bytes.items(), key=lambda x: x[1], reverse=True):
+                line = f"  {ip:<15} ({current_leases.get(ip, '-')}): {fmt_bytes(b)}"
+                print(line)
+                summary_lines.append(line)
+        else:
+            line_dev = f"  Device {target_ip} ({current_leases.get(target_ip, '-')}) total: {fmt_bytes(dev_total_bytes[target_ip])}"
+            print(line_dev)
+            summary_lines.append(line_dev)
+            for ext_ip, b in sorted(peer_total_bytes[target_ip].items(), key=lambda x: x[1], reverse=True):
+                line_peer = f"    -> {get_service(ext_ip):<30} {ext_ip:<16} : {fmt_bytes(b)}"
+                print(line_peer)
+                summary_lines.append(line_peer)
+
+        if log_file:
+            try:
+                with open(log_file, "w", encoding="utf-8") as f:
+                    f.write("\n".join(summary_lines) + "\n")
+                print(f"\n[OK] Log saved to: {log_file}")
+            except Exception as e:
+                print(f"\n[Error saving log]: {e}")
+        print("Done.")
+
+
+if __name__ == "__main__":
+    main()

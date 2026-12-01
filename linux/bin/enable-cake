@@ -1,0 +1,7 @@
+#!/bin/bash
+RATE="${1:-20mbit}"
+sudo mkdir -p /var/lib/misc
+sudo /usr/local/sbin/cake-shaper.sh "$RATE"
+sudo systemctl daemon-reload
+sudo systemctl enable --now cake-dhcp.service
+sudo -E /usr/local/sbin/huawei-dhcp-toggle.py 0

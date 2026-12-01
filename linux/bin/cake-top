@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+from collections import defaultdict
+
+
+def get_default_iface():
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if "dev" in parts:
+                return parts[parts.index("dev") + 1]
+    except Exception:
+        pass
+    return "eth0"
+
+
+def get_local_ip(router_ip):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((router_ip, 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return os.environ.get("CAKE_GATEWAY_IP", "192.168.1.10")
+
+
+ROUTER_IP = os.environ.get("ROUTER_IP", "192.168.1.1")
+LAN_PREFIX = ".".join(ROUTER_IP.split(".")[:3]) + "."
+IFACE = os.environ.get("CAKE_IFACE") or get_default_iface()
+LEASE_FILE = "/var/lib/misc/dnsmasq.leases"
+IGNORE_LOCAL = {ROUTER_IP, get_local_ip(ROUTER_IP), f"{LAN_PREFIX}255"}
+
+
+def load_leases():
+    names = {}
+    try:
+        with open(LEASE_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 4:
+                    ip = parts[2]
+                    name = parts[3] if parts[3] != "*" else parts[1]
+                    names[ip] = name[:20]
+    except Exception:
+        pass
+    return names
+
+
+def fmt_rate(bps):
+    if bps >= 1_000_000:
+        return f"{bps / 1_000_000:6.2f} Mbit/s"
+    if bps >= 1_000:
+        return f"{bps / 1_000:6.1f} Kbit/s"
+    return f"{int(bps):6d}  bit/s"
+
+
+def main():
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", sys.executable] + sys.argv)
+
+    once = "-1" in sys.argv or "--once" in sys.argv
+    interval = 2.0
+
+    # ETH_P_ALL captures both RX (client upload) and TX (un-NAT'd client download)
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+    sock.bind((IFACE, 0))
+    sock.setblocking(False)
+
+    try:
+        while True:
+            t_start = time.monotonic()
+            dev_bytes = defaultdict(int)
+            peer_bytes = defaultdict(lambda: defaultdict(int))
+
+            while True:
+                now = time.monotonic()
+                rem = interval - (now - t_start)
+                if rem <= 0:
+                    break
+                try:
+                    pkt, addr = sock.recvfrom(65535)
+                except BlockingIOError:
+                    time.sleep(min(0.02, max(0.001, rem)))
+                    continue
+
+                if len(pkt) < 34:
+                    continue
+                if struct.unpack("!H", pkt[12:14])[0] != 0x0800:
+                    continue
+                ip_hdr = pkt[14:34]
+                if (ip_hdr[0] >> 4) != 4:
+                    continue
+                ip_tot_len = struct.unpack("!H", ip_hdr[2:4])[0]
+                tot_len = (
+                    len(pkt)
+                    if (ip_tot_len < 20 or len(pkt) > max(64, ip_tot_len + 14))
+                    else (ip_tot_len + 14)
+                )
+                src_ip = socket.inet_ntoa(ip_hdr[12:16])
+                dst_ip = socket.inet_ntoa(ip_hdr[16:20])
+
+                src_local = src_ip.startswith(LAN_PREFIX)
+                dst_local = dst_ip.startswith(LAN_PREFIX)
+                is_outgoing = addr[2] == socket.PACKET_OUTGOING
+
+                if not is_outgoing and src_local and not dst_local and src_ip not in IGNORE_LOCAL:
+                    if not dst_ip.startswith(("224.", "239.")) and dst_ip != "255.255.255.255":
+                        dev_bytes[src_ip] += tot_len
+                        peer_bytes[src_ip][dst_ip] += tot_len
+                elif is_outgoing and dst_local and not src_local and dst_ip not in IGNORE_LOCAL:
+                    if not src_ip.startswith(("224.", "239.")):
+                        dev_bytes[dst_ip] += tot_len
+                        peer_bytes[dst_ip][src_ip] += tot_len
+
+            elapsed = max(0.1, time.monotonic() - t_start)
+            names = load_leases()
+            all_ips = set(names.keys()) | set(dev_bytes.keys())
+
+            rows = []
+            total_bps = 0.0
+            for ip in all_ips:
+                b = dev_bytes.get(ip, 0)
+                bps = (b * 8.0) / elapsed
+                total_bps += bps
+                peers = peer_bytes.get(ip, {})
+                top_peers = sorted(peers.items(), key=lambda x: x[1], reverse=True)[:3]
+                peer_str = ", ".join(p[0] for p in top_peers) if top_peers else "-"
+                rows.append((bps, ip, names.get(ip, "-"), peer_str))
+
+            rows.sort(key=lambda x: (x[0], [int(o) for o in x[1].split(".")]), reverse=True)
+
+            if not once:
+                sys.stdout.write("\033[2J\033[H")
+            print("=== CAKE-TOP: Live Speed per Device (Ctrl+C to exit) ===")
+            print(f"{'IP Address':<16} {'Device':<21} {'Speed':>13}   {'Talking with (Top IPs)'}")
+            print("-" * 92)
+            for bps, ip, name, peer_str in rows:
+                print(f"{ip:<16} {name:<21} {fmt_rate(bps):>13}   {peer_str}")
+            print("-" * 92)
+            print(f"{'TOTAL:':<38} {fmt_rate(total_bps):>13}")
+            sys.stdout.flush()
+
+            if once:
+                break
+    except KeyboardInterrupt:
+        print("\nExited.")
+
+
+if __name__ == "__main__":
+    main()
